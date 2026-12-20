@@ -36,6 +36,7 @@ import org.bukkit.event.Event;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.AreaEffectCloudApplyEvent;
 import org.bukkit.event.entity.EntityCombustByEntityEvent;
 import org.bukkit.event.entity.EntityCombustEvent;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
@@ -56,6 +57,7 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -1012,6 +1014,70 @@ public class EntityDamageHandler implements Listener
                 }
             }
         }
+    }
+
+    //when a lingering potion's cloud applies its effects to one or more entities...
+    //Splash potions are covered by onPotionSplash and cloud damage by the damage handler, but a cloud's other
+    //effects (poison, slowness, weakness...) are applied without any damage event.
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.LOWEST)
+    public void onAreaEffectCloudApply(@NotNull AreaEffectCloudApplyEvent event)
+    {
+        if (!instance.config_pvp_noCombatInPlayerLandClaims
+                && !instance.config_pvp_noCombatInAdminLandClaims
+                && !instance.config_pvp_protectFreshSpawns)
+        {
+            return;
+        }
+
+        AreaEffectCloud cloud = event.getEntity();
+        if (!instance.pvpRulesApply(cloud.getWorld())) return;
+
+        //ignore clouds not created by players (dragon breath, dispensers, creepers...)
+        if (!(cloud.getSource() instanceof Player thrower)) return;
+        UUID ownerId = thrower.getUniqueId();
+
+        //no restrictions for clouds with only positive effects
+        boolean harmful = false;
+        if (cloud.getBasePotionType() != null)
+        {
+            for (PotionEffect effect : cloud.getBasePotionType().getPotionEffects())
+            {
+                if (effect.getType().getCategory() != PotionEffectTypeCategory.BENEFICIAL) harmful = true;
+            }
+        }
+        for (PotionEffect effect : cloud.getCustomEffects())
+        {
+            if (effect.getType().getCategory() != PotionEffectTypeCategory.BENEFICIAL) harmful = true;
+        }
+        if (!harmful) return;
+
+        PlayerData throwerData = this.dataStore.getPlayerData(ownerId);
+        if (throwerData.ignoreClaims) return;
+
+        event.getAffectedEntities().removeIf(affected ->
+        {
+            //always impact non players and the thrower
+            if (!(affected instanceof Player affectedPlayer)) return false;
+            if (affectedPlayer.getUniqueId().equals(ownerId)) return false;
+
+            PlayerData affectedData = this.dataStore.getPlayerData(affectedPlayer.getUniqueId());
+
+            //FEATURE: prevent pvp in the first minute after spawn and when one or both players have no inventory
+            if (instance.config_pvp_protectFreshSpawns
+                    && (affectedData.pvpImmune || throwerData.pvpImmune))
+            {
+                return true;
+            }
+
+            //FEATURE: prevent players from engaging in PvP combat inside land claims (when it's disabled)
+            AtomicBoolean prevented = new AtomicBoolean(false);
+            if (handlePvpInClaim(thrower, affectedPlayer, thrower.getLocation(), throwerData, () -> prevented.set(true)))
+            {
+                return prevented.get();
+            }
+            handlePvpInClaim(thrower, affectedPlayer, affectedPlayer.getLocation(), affectedData, () -> prevented.set(true));
+            return prevented.get();
+        });
     }
 
     private record EntityDamageInstance(
